@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { adminApi } from '../services/api';
+import { supabase, isSupabaseConfigured } from '../lib/supabase';
 
 interface AdminUser {
   _id: string;
@@ -21,41 +22,76 @@ const AdminAuthContext = createContext<AdminAuthContextType | undefined>(undefin
 
 export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<AdminUser | null>(null);
-  const [token, setToken] = useState<string | null>(() => localStorage.getItem('nestandkey_admin_token'));
+  const [token, setToken] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
+  const logout = useCallback(() => {
+    supabase.auth.signOut().catch(() => {});
+    setToken(null);
+    setUser(null);
+  }, []);
+
+  const hydrateAdmin = useCallback(
+    async (accessToken: string | null) => {
+      if (!accessToken) {
+        setToken(null);
+        setUser(null);
+        setIsLoading(false);
+        return;
+      }
+
+      setToken(accessToken);
+      try {
+        const res = await adminApi.getMe();
+        if (res.user.role === 'ADMIN') {
+          setUser(res.user);
+        } else {
+          logout();
+        }
+      } catch {
+        logout();
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [logout]
+  );
+
   useEffect(() => {
-    if (token) {
-      adminApi
-        .getMe()
-        .then((res) => {
-          if (res.user.role === 'ADMIN') {
-            setUser(res.user);
-          } else {
-            logout();
-          }
-        })
-        .catch(() => logout())
-        .finally(() => setIsLoading(false));
-    } else {
+    if (!isSupabaseConfigured) {
       setIsLoading(false);
+      return;
     }
-  }, [token]);
+
+    let isMounted = true;
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!isMounted) return;
+        hydrateAdmin(data.session?.access_token ?? null);
+      })
+      .catch(() => {
+        if (isMounted) setIsLoading(false);
+      });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!isMounted) return;
+      hydrateAdmin(session?.access_token ?? null);
+    });
+
+    return () => {
+      isMounted = false;
+      listener.subscription.unsubscribe();
+    };
+  }, [hydrateAdmin]);
 
   const login = async (email: string, password: string) => {
     const res = await adminApi.login(email, password);
     if (res.user.role !== 'ADMIN') {
       throw new Error('Access denied. Administrator clearance required.');
     }
-    localStorage.setItem('nestandkey_admin_token', res.token);
     setToken(res.token);
     setUser(res.user);
-  };
-
-  const logout = () => {
-    localStorage.removeItem('nestandkey_admin_token');
-    setToken(null);
-    setUser(null);
   };
 
   return (
